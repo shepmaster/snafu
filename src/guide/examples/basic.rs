@@ -15,13 +15,18 @@ use crate::prelude::*;
 /// ## Leaf errors
 ///
 /// Context selectors for error variants without a `source`, such
-/// as [`LeafSnafu`], have methods to construct them, such as
-/// [`LeafSnafu::build`] or [`LeafSnafu::fail`]. The [`ensure`] macro also
-/// accepts these kinds of context selectors.
+/// as [`LeafSnafu`], can produce either the error itself with
+/// [`LeafSnafu::build`] or a `Result` containing the error with
+/// [`LeafSnafu::fail`]. The [`ensure`] macro also accepts these kinds of
+/// context selectors.
 ///
 /// ```
 /// # use snafu::guide::examples::basic::*;
 /// use snafu::prelude::*;
+///
+/// fn make_error() -> Error {
+///     LeafSnafu { user_id: 42 }.build()
+/// }
 ///
 /// fn always_fails() -> Result<(), Error> {
 ///     LeafSnafu { user_id: 42 }.fail()
