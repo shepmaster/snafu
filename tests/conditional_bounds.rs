@@ -730,6 +730,24 @@ fn const_arguments_are_generic_even_without_braces() {
     .build();
     assert_eq!(error.to_string(), "7");
     let _: BufferError<0> = BufferSnafu { buffer: Buffer([]) }.build();
+
+    macro_rules! id {
+        ($n:ident) => {
+            $n
+        };
+    }
+    #[derive(Snafu)]
+    #[snafu(display("{buffer}"))]
+    struct MacroBufferError<const N: usize> {
+        buffer: Buffer<{ id!(N) }>,
+    }
+    assert_eq!(
+        MacroBufferError {
+            buffer: Buffer([7])
+        }
+        .to_string(),
+        "7"
+    );
 }
 
 #[test]
@@ -763,6 +781,18 @@ fn display_preserves_reference_impls_and_object_lifetimes() {
         right: &OnlyRef,
     };
     assert_eq!(pair.to_string(), "by reference/by reference");
+
+    #[derive(Debug, Snafu)]
+    #[snafu(display("{left}/{right}"))]
+    struct NestedError<'a, 'b, T> {
+        left: &'a &'a T,
+        right: &'b &'b T,
+    }
+    let nested = NestedError {
+        left: &&OnlyRef,
+        right: &&OnlyRef,
+    };
+    assert_eq!(nested.to_string(), "by reference/by reference");
 
     trait Descr<T>: fmt::Debug + fmt::Display {}
     impl Descr<u8> for &str {}
@@ -803,8 +833,32 @@ fn implicit_data_can_use_a_conditional_error_without_deref() {
 }
 
 #[test]
+fn empty_error_bounds_allow_a_direct_source_without_deref() {
+    #[derive(Debug)]
+    struct Wrapper<T: ?Sized>(Box<T>);
+    impl<T: ?Sized + snafu::AsErrorSource> snafu::AsErrorSource for Wrapper<T> {
+        fn as_error_source(&self) -> &(dyn Error + 'static) {
+            self.0.as_ref().as_error_source()
+        }
+    }
+
+    #[derive(Debug, Snafu)]
+    #[snafu(error_bounds())]
+    struct WrappedError<T: ?Sized + snafu::AsErrorSource> {
+        source: Wrapper<T>,
+        backtrace: snafu::Backtrace,
+    }
+
+    let source: Box<dyn Error> = Box::new(std::io::Error::other("cause"));
+    let error: WrappedError<dyn Error> = WrappedSnafu.into_error(Wrapper(source));
+    assert!(error.backtrace().is_some());
+    assert!(error.source().unwrap().is::<std::io::Error>());
+}
+
+#[test]
 fn prelude_reexports_forward_to_the_borrowed_source() {
     use snafu::FromString;
+    use std::prelude::v1;
 
     #[derive(Debug, Snafu)]
     struct PreludeError<T: ?Sized> {
@@ -830,6 +884,18 @@ fn prelude_reexports_forward_to_the_borrowed_source() {
             .source()
             .is_none()
     );
+
+    #[derive(Debug, Snafu)]
+    #[snafu(whatever, display("{message}"))]
+    struct ImportedError<E: ?Sized> {
+        #[snafu(source(from(v1::Box<E>, Some)))]
+        source: v1::Option<v1::Box<E>>,
+        message: String,
+        backtrace: snafu::Backtrace,
+    }
+    let source: Box<dyn Error> = Box::new(std::io::Error::other("cause"));
+    let error = ImportedError::with_source(source, "outer".into());
+    assert!(error.source().unwrap().is::<std::io::Error>());
 }
 
 #[test]
@@ -860,11 +926,24 @@ fn type_macro_arguments_can_name_generic_fields_and_sources() {
         MacroSnafu { value: 42u32 }.into_error(std::io::Error::other("cause"));
     assert_eq!(error.to_string(), "42");
     assert!(error.source().unwrap().is::<std::io::Error>());
+
+    macro_rules! bounded {
+        ($ty:ident: $bound:path) => {
+            $ty
+        };
+    }
+    #[derive(Snafu)]
+    #[snafu(display("{value}"))]
+    struct BoundedError<T> {
+        value: bounded!(T: fmt::Display),
+    }
+    assert_eq!(BoundedError { value: 42 }.to_string(), "42");
 }
 
 #[cfg(feature = "unstable-provider-api")]
 #[test]
 fn provider_bounds_accept_elided_references() {
+    use std::borrow::Cow;
     use std::error::request_value;
 
     #[derive(Debug, Snafu)]
@@ -879,6 +958,23 @@ fn provider_bounds_accept_elided_references() {
 
     let error = StaticError { data: &42u32 };
     assert_eq!(request_value::<&u32>(&error), Some(&42));
+
+    macro_rules! id {
+        ($ty:ty) => {
+            $ty
+        };
+    }
+    #[derive(Debug, Snafu)]
+    #[snafu(provide(Cow<'_, T> => Cow::Borrowed(*data)), provide(id!(&T) => *data))]
+    struct BorrowedDataError<T: Clone + 'static> {
+        data: &'static T,
+    }
+    let borrowed = BorrowedDataError { data: &42u32 };
+    assert_eq!(
+        request_value::<Cow<'_, u32>>(&borrowed),
+        Some(Cow::Borrowed(&42))
+    );
+    assert_eq!(request_value::<&u32>(&borrowed), Some(&42));
     static LEAF: LeafError = LeafError;
     #[derive(Debug, Snafu)]
     struct LeafError;

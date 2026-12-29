@@ -117,7 +117,14 @@ impl<'ast> Visit<'ast> for FreeNames<'_, 'ast> {
 
     fn visit_type_macro(&mut self, m: &'ast syn::TypeMacro) {
         let tokens = &m.mac.tokens;
-        if let Ok(arg) = syn::parse2::<GenericArgument>(tokens.clone()) {
+        // An apparent associated binding such as T: Display can be macro
+        // syntax where the name on the left is itself a generic parameter.
+        if let Ok(
+            arg @ (GenericArgument::Type(_)
+            | GenericArgument::Lifetime(_)
+            | GenericArgument::Const(_)),
+        ) = syn::parse2::<GenericArgument>(tokens.clone())
+        {
             // Preserve local paths and binders when the input is itself a type.
             let mut nested = self.clone();
             nested.visit_generic_argument(&arg);
@@ -125,6 +132,10 @@ impl<'ast> Visit<'ast> for FreeNames<'_, 'ast> {
         } else {
             self.found |= self.macro_uses_generic(tokens.clone());
         }
+    }
+
+    fn visit_expr_macro(&mut self, m: &'ast syn::ExprMacro) {
+        self.found |= self.macro_uses_generic(m.mac.tokens.clone());
     }
 
     fn visit_bound_lifetimes(&mut self, binder: &'ast syn::BoundLifetimes) {
@@ -236,6 +247,8 @@ mod tests {
             "id!(for<'a> fn(&'a ()))",
             "for<'a> fn(ty!(key => 'a))",
             "[u8; { type T = u8; size_of::<id!(T)>() }]",
+            "[u8; { type T = u8; size_of::<bounded!(T: Display)>() }]",
+            "[u8; { const N: usize = 0; id!(N) }]",
             "external::T",
             "::T::Item",
             "&'T ()",

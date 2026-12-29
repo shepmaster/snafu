@@ -108,6 +108,11 @@ pub struct BorrowedDataError<T: 'static> {
     pub callback: for<'__snafu> fn(&'__snafu str),
 }
 
+#[cfg(feature = "unstable-provider-api")]
+#[derive(Debug, Snafu)]
+#[snafu(provide(for<'r#__snafu> fn(&'r#__snafu str) => |_| {}))]
+pub struct RawBinderError;
+
 #[test]
 fn reference_only_display_is_available_without_std() {
     struct OnlyRef;

@@ -762,16 +762,20 @@ pub(crate) fn fresh_lifetime(
     generics: &syn::Generics,
     tokens: &proc_macro2::TokenStream,
 ) -> syn::Lifetime {
+    use syn::ext::IdentExt;
     fn contains(tokens: proc_macro2::TokenStream, name: &str) -> bool {
         tokens.into_iter().any(|token| match token {
-            proc_macro2::TokenTree::Ident(id) => id == name,
+            proc_macro2::TokenTree::Ident(id) => id.unraw() == name,
             proc_macro2::TokenTree::Group(g) => contains(g.stream(), name),
             _ => false,
         })
     }
 
     let mut name = String::from("__snafu");
-    while generics.lifetimes().any(|p| p.lifetime.ident == name) || contains(tokens.clone(), &name)
+    while generics
+        .lifetimes()
+        .any(|p| p.lifetime.ident.unraw() == name)
+        || contains(tokens.clone(), &name)
     {
         name.push('_');
     }

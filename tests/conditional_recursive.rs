@@ -284,3 +284,24 @@ fn recursive_aliases_preserve_display_source_and_backtrace() {
     assert!(erased.source().unwrap().is::<Box<ChainError<u8>>>());
     assert!(error.backtrace().is_none());
 }
+
+#[test]
+fn recursive_aliases_ignore_const_arguments() {
+    type Link<T, const N: usize> = Box<T>;
+
+    #[derive(Debug, Snafu)]
+    enum ChainError<const N: usize> {
+        End,
+        #[snafu(display("next {source}"))]
+        Next {
+            #[snafu(backtrace)]
+            source: Link<ChainError<N>, N>,
+        },
+    }
+
+    let error: ChainError<1> = NextSnafu.into_error(Box::new(ChainError::End));
+    let erased: &dyn Error = &error;
+    assert_eq!(erased.to_string(), "next End");
+    assert!(erased.source().unwrap().is::<Box<ChainError<1>>>());
+    assert!(error.backtrace().is_none());
+}

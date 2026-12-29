@@ -66,14 +66,21 @@ fn is_recursive(mut ty: &Type, name: &syn::Ident, generics: &Generics) -> bool {
         {
             return false;
         }
-        let Some(mut args) = type_arguments(ty) else {
-            return false;
-        };
-        let (Some(inner), None) = (args.next(), args.next()) else {
+        let Some(inner) = wrapper_type(ty, generics) else {
             return false;
         };
         ty = inner;
     }
+}
+
+// syn parses a bare const argument like N in Link<T, N> as a type.
+fn wrapper_type<'a>(ty: &'a Type, generics: &Generics) -> Option<&'a Type> {
+    let mut types = type_arguments(ty)?.filter(|ty| {
+        !matches!(ty, Type::Path(p) if p.qself.is_none()
+            && generics.const_params().any(|c| p.path.is_ident(&c.ident)))
+    });
+    let inner = types.next()?;
+    types.next().is_none().then_some(inner)
 }
 
 fn type_arguments(ty: &Type) -> Option<impl Iterator<Item = &Type>> {
@@ -106,6 +113,7 @@ fn standard_inner<'a>(ty: &'a Type, module: &str, name: &str) -> Option<&'a Type
     match segments.len() {
         1 if p.path.leading_colon.is_none() => {}
         2 if segments[0].ident == module => {}
+        2 if segments[0].ident == "v1" && matches!(name, "Box" | "Option") => {}
         3 if (segments[0].ident == "std" || segments[0].ident == library)
             && segments[1].ident == module => {}
         4 if (segments[0].ident == "std" && matches!(name, "Box" | "Option")
@@ -134,10 +142,23 @@ pub(crate) fn provider_types<'a>(
     struct ProviderType;
     impl VisitMut for ProviderType {
         fn visit_type_reference_mut(&mut self, r: &mut syn::TypeReference) {
-            if r.lifetime.as_ref().map_or(true, |lt| lt.ident == "_") {
+            if r.lifetime.is_none() {
                 r.lifetime = Some(syn::parse_quote!('static));
             }
             visit_mut::visit_type_reference_mut(self, r);
+        }
+
+        fn visit_lifetime_mut(&mut self, lt: &mut syn::Lifetime) {
+            if lt.ident == "_" {
+                *lt = syn::parse_quote!('static);
+            }
+        }
+
+        fn visit_type_macro_mut(&mut self, m: &mut syn::TypeMacro) {
+            if let Ok(mut ty) = syn::parse2::<Type>(m.mac.tokens.clone()) {
+                self.visit_type_mut(&mut ty);
+                m.mac.tokens = quote!(#ty);
+            }
         }
 
         fn visit_type_bare_fn_mut(&mut self, _: &mut syn::TypeBareFn) {}
@@ -223,16 +244,13 @@ pub(crate) fn compat(
     result
 }
 
-// With an explicit empty Error override, source() already relies on
-// autoderef under the declared bounds. For an opaque pointer, require
-// rustc to verify the forwarding relationship on the constructor too.
-fn source_pointee<'a>(ty: &'a Type, generics: &Generics) -> Option<&'a syn::Ident> {
-    let mut types = type_arguments(ty)?;
-    let Type::Path(p) = types.next()? else {
-        return None;
+fn has_source_pointee(ty: &Type, generics: &Generics) -> bool {
+    let Some(Type::Path(p)) = wrapper_type(ty, generics) else {
+        return false;
     };
-    let name = p.path.get_ident()?;
-    (types.next().is_none() && is_source_pointee(name, generics)).then_some(name)
+    p.path
+        .get_ident()
+        .map_or(false, |id| is_source_pointee(id, generics))
 }
 
 pub(crate) fn construction(
@@ -264,21 +282,42 @@ pub(crate) fn construction(
                 source.transformation.target_ty()
             };
             let ty = source_receiver(ty);
-            if depends_on_generics(ty, generics) {
-                match (
-                    container.selector_kind.is_whatever(),
-                    error_bounds,
-                    source_pointee(ty, generics),
-                ) {
-                    (false, Some([]), Some(inner)) => {
-                        result.push(quote!(#ty: ::core::ops::Deref<Target = #inner>));
-                    }
-                    _ => result.push(quote!(#ty: #root::AsErrorSource)),
-                }
+            // As in source(), let method lookup select the wrapper's own
+            // implementation or autoderef to the explicitly bounded pointee.
+            let declared = !container.selector_kind.is_whatever()
+                && matches!(error_bounds, Some([]))
+                && has_source_pointee(ty, generics);
+            if !declared && depends_on_generics(ty, generics) {
+                result.push(quote!(#ty: #root::AsErrorSource));
             }
         }
     }
     result
+}
+
+// Rename lifetimes by first occurrence along the reference chain. Repeated
+// lifetimes share a binder. Leave the referent and its own binders intact.
+fn reference_bound(ty: &Type, trait_name: &syn::Ident, generics: &Generics) -> TokenStream {
+    use syn::ext::IdentExt;
+    let mut used = quote!(#ty);
+    let mut names = BTreeMap::new();
+    let mut binders = Vec::new();
+    let mut refs = TokenStream::new();
+    let mut elem = ty;
+    while let Type::Reference(r) = elem {
+        let lifetime = r.lifetime.as_ref().map(|lt| {
+            names.entry(lt.ident.unraw()).or_insert_with(|| {
+                let fresh = crate::shared::fresh_lifetime(generics, &used);
+                fresh.to_tokens(&mut used);
+                binders.push(fresh.clone());
+                fresh
+            })
+        });
+        let mutable = &r.mutability;
+        refs.extend(quote!(& #lifetime #mutable));
+        elem = ungroup(&r.elem);
+    }
+    quote!(for<#(#binders),*> #refs #elem: ::core::fmt::#trait_name)
 }
 
 pub(crate) fn display<'a>(
@@ -290,26 +329,22 @@ pub(crate) fn display<'a>(
     if let Some(explicit) = explicit {
         return Ok(explicit.iter().map(|p| quote!(#p)).collect());
     }
-    // Only combine references whose predicates differ solely by their
-    // outer lifetime. A reference can implement Display independently of
-    // its referent, and can supply the lifetime of a borrowed trait object.
+    // Keep the original lifetime constraints unless distinct predicates
+    // would overlap. A reference may implement Display independently.
     let mut bounds = BTreeMap::new();
     let mut add = |ty: &Type, trait_name: syn::Ident| {
         let ty = ungroup(ty);
         let bound = quote!(#ty: ::core::fmt::#trait_name);
-        let Type::Reference(r) = ty else {
+        let Type::Reference(_) = ty else {
             bounds.insert(bound.to_string(), bound);
             return;
         };
-        let elem = &r.elem;
-        let mutable = &r.mutability;
-        let key = quote!(& #mutable #elem: ::core::fmt::#trait_name).to_string();
+        let normalized = reference_bound(ty, &trait_name, generics);
         bounds
-            .entry(key)
+            .entry(normalized.to_string())
             .and_modify(|previous| {
                 if previous.to_string() != bound.to_string() {
-                    let lt = crate::shared::fresh_lifetime(generics, &bound);
-                    *previous = quote!(for<#lt> &#lt #mutable #elem: ::core::fmt::#trait_name);
+                    *previous = normalized;
                 }
             })
             .or_insert(bound);
