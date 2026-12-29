@@ -92,3 +92,30 @@ pub fn diagnostics(data: u32) {
     let details: DetailsError<u32, snafu::Backtrace> = DetailsSnafu { data }.build();
     let _: &dyn snafu::Error = &details;
 }
+
+#[derive(Debug, Snafu)]
+#[snafu(display("{value}"))]
+pub struct ReferenceError<'a, T> {
+    pub value: &'a T,
+}
+
+#[cfg(feature = "unstable-provider-api")]
+#[derive(Debug, Snafu)]
+#[snafu(provide(&T => *data))]
+pub struct BorrowedDataError<T: 'static> {
+    pub data: &'static T,
+    #[snafu(provide)]
+    pub callback: for<'__snafu> fn(&'__snafu str),
+}
+
+#[test]
+fn reference_only_display_is_available_without_std() {
+    struct OnlyRef;
+    impl core::fmt::Display for &OnlyRef {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("borrowed")
+        }
+    }
+    let error = ReferenceError { value: &OnlyRef };
+    let _: &dyn core::fmt::Display = &error;
+}

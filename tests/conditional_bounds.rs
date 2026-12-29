@@ -731,3 +731,193 @@ fn const_arguments_are_generic_even_without_braces() {
     assert_eq!(error.to_string(), "7");
     let _: BufferError<0> = BufferSnafu { buffer: Buffer([]) }.build();
 }
+
+#[test]
+fn display_preserves_reference_impls_and_object_lifetimes() {
+    #[derive(Debug)]
+    struct OnlyRef;
+    impl fmt::Display for &OnlyRef {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("by reference")
+        }
+    }
+
+    #[derive(Debug, Snafu)]
+    #[snafu(display("{value}"))]
+    struct ReferenceError<'a, T> {
+        value: &'a T,
+    }
+    assert_eq!(
+        ReferenceError { value: &OnlyRef }.to_string(),
+        "by reference"
+    );
+
+    #[derive(Debug, Snafu)]
+    #[snafu(display("{left}/{right}"))]
+    struct PairError<'a, 'b, T> {
+        left: &'a T,
+        right: &'b T,
+    }
+    let pair = PairError {
+        left: &OnlyRef,
+        right: &OnlyRef,
+    };
+    assert_eq!(pair.to_string(), "by reference/by reference");
+
+    trait Descr<T>: fmt::Debug + fmt::Display {}
+    impl Descr<u8> for &str {}
+
+    #[derive(Debug, Snafu)]
+    #[snafu(display("{value}"))]
+    struct ObjectError<'a, T> {
+        value: &'a dyn Descr<T>,
+    }
+    let text = String::from("borrowed");
+    let error = ObjectError {
+        value: &text.as_str(),
+    };
+    assert_eq!(error.to_string(), text);
+}
+
+#[test]
+fn implicit_data_can_use_a_conditional_error_without_deref() {
+    #[derive(Debug)]
+    struct Wrapper<T: ?Sized>(Box<T>);
+    impl<T: fmt::Display> fmt::Display for Wrapper<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+    impl<T: Error> Error for Wrapper<T> {}
+
+    #[derive(Debug, Snafu)]
+    struct ContextError<T: ?Sized + snafu::AsErrorSource> {
+        backtrace: snafu::Backtrace,
+        source: Wrapper<T>,
+    }
+
+    let error: ContextError<_> =
+        ContextSnafu.into_error(Wrapper(Box::new(std::io::Error::other("cause"))));
+    assert!(error.backtrace().is_some());
+    assert!(error.source().unwrap().is::<Wrapper<std::io::Error>>());
+}
+
+#[test]
+fn prelude_reexports_forward_to_the_borrowed_source() {
+    use snafu::FromString;
+
+    #[derive(Debug, Snafu)]
+    struct PreludeError<T: ?Sized> {
+        source: std::prelude::v1::Box<T>,
+        backtrace: snafu::Backtrace,
+    }
+
+    #[derive(Debug, Snafu)]
+    #[snafu(whatever, display("{message}"))]
+    struct MessageError<E> {
+        #[snafu(source(from(E, Some)))]
+        source: std::prelude::v1::Option<E>,
+        message: String,
+    }
+
+    let source: Box<dyn Error> = Box::new(std::io::Error::other("cause"));
+    let error: PreludeError<dyn Error> = PreludeSnafu.into_error(source);
+    assert!(error.source().unwrap().is::<std::io::Error>());
+    let message = MessageError::with_source(error, "outer".into());
+    assert!(message.source().unwrap().is::<PreludeError<dyn Error>>());
+    assert!(
+        MessageError::<std::io::Error>::without_source("empty".into())
+            .source()
+            .is_none()
+    );
+}
+
+#[test]
+fn type_macro_arguments_can_name_generic_fields_and_sources() {
+    macro_rules! id {
+        ($ty:ty) => {
+            $ty
+        };
+    }
+
+    #[derive(Snafu)]
+    #[snafu(display("{value}"))]
+    struct MacroError<T, E> {
+        value: id!(T),
+        source: id!(E),
+    }
+
+    impl<T: fmt::Debug, E: fmt::Debug> fmt::Debug for MacroError<T, E> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_tuple("MacroError")
+                .field(&self.value)
+                .field(&self.source)
+                .finish()
+        }
+    }
+
+    let error: MacroError<u32, _> =
+        MacroSnafu { value: 42u32 }.into_error(std::io::Error::other("cause"));
+    assert_eq!(error.to_string(), "42");
+    assert!(error.source().unwrap().is::<std::io::Error>());
+}
+
+#[cfg(feature = "unstable-provider-api")]
+#[test]
+fn provider_bounds_accept_elided_references() {
+    use std::error::request_value;
+
+    #[derive(Debug, Snafu)]
+    #[snafu(provide(&T => *data))]
+    struct StaticError<T: 'static> {
+        data: &'static T,
+    }
+
+    #[derive(Debug, Snafu)]
+    #[snafu(source(from(exact)), provide(Option<&T> => Some(*v)))]
+    struct PublicError<T: 'static>(&'static T);
+
+    let error = StaticError { data: &42u32 };
+    assert_eq!(request_value::<&u32>(&error), Some(&42));
+    static LEAF: LeafError = LeafError;
+    #[derive(Debug, Snafu)]
+    struct LeafError;
+    let public = PublicError(&LEAF);
+    assert!(std::ptr::eq(
+        request_value::<Option<&LeafError>>(&public)
+            .unwrap()
+            .unwrap(),
+        &LEAF
+    ));
+}
+
+#[cfg(feature = "unstable-provider-api")]
+#[test]
+fn provider_lifetimes_avoid_higher_ranked_binders() {
+    use std::error::{request_ref, request_value};
+
+    #[derive(Debug, Snafu)]
+    struct CallbackError<'__snafu> {
+        label: &'__snafu str,
+        #[snafu(provide)]
+        callback: for<'__snafu_> fn(&'__snafu_ str),
+    }
+
+    #[derive(Debug, Snafu)]
+    #[snafu(source(from(exact)), provide(for<'__snafu> fn(&'__snafu str) => check))]
+    struct PublicError(LeafError);
+
+    #[derive(Debug, Snafu)]
+    struct LeafError;
+
+    fn check(s: &str) {
+        assert_eq!(s, "called");
+    }
+    let error = CallbackError {
+        label: "called",
+        callback: check,
+    };
+    request_ref::<fn(&str)>(&error).unwrap()(error.label);
+    let public = PublicError(LeafError);
+    request_value::<fn(&str)>(&public).unwrap()("called");
+}

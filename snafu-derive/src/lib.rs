@@ -569,6 +569,7 @@ impl<'a> quote::ToTokens for ContextSelector<'a> {
             self.1,
             &self.0.generics,
             &self.0.crate_root,
+            self.0.error_bounds.as_deref(),
         ));
         let context_selector = ContextSelector {
             backtrace_field: self.1.backtrace_field.as_ref(),
@@ -819,6 +820,7 @@ impl NamedStructInfo {
             field_container,
             &self.generics,
             &**crate_root,
+            field_container.error_bounds.as_deref(),
         ));
 
         use crate::shared::{Error, ErrorProvideMatchArm, ErrorSourceMatchArm};
@@ -1016,20 +1018,19 @@ impl TupleStructInfo {
         };
 
         let provide_fn = if cfg!(feature = "unstable-provider-api") {
-            use shared::error::PROVIDE_ARG;
-
             let explicit_calls = shared::error::quote_provides(&provides);
-            let lifetime = shared::error::provide_lifetime(generics.generics);
-
-            Some(quote! {
-                fn provide<#lifetime>(&#lifetime self, #PROVIDE_ARG: &mut #crate_root::error::Request<#lifetime>) {
-                    match self {
-                        Self(v) => {
-                            #(#explicit_calls;)*
-                        }
-                    };
-                }
-            })
+            let body = quote! {
+                match self {
+                    Self(v) => {
+                        #(#explicit_calls;)*
+                    }
+                };
+            };
+            Some(shared::error::provide_method(
+                generics.generics,
+                &*crate_root,
+                body,
+            ))
         } else {
             None
         };

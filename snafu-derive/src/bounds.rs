@@ -18,9 +18,6 @@ fn ungroup(mut ty: &Type) -> &Type {
     }
 }
 
-// Formatting traits (except Pointer) forward through &T and &mut T.
-// Keeping the reference lifetime in the predicate can give rustc multiple
-// indistinguishable candidates across fields or variants.
 fn referent(mut ty: &Type) -> &Type {
     while let Type::Reference(r) = ungroup(ty) {
         ty = &r.elem;
@@ -41,19 +38,42 @@ fn source_receiver(mut ty: &Type) -> &Type {
     }
 }
 
-// Only a forwarding chain to the error itself creates a circular obligation.
-// A projection on Self or another type parameterized by Self is independent.
-fn is_recursive(ty: &Type, name: &syn::Ident) -> bool {
-    let Type::Path(p) = source_receiver(ty) else {
-        return false;
-    };
-    let segments = &p.path.segments;
-    p.qself.is_none()
-        && p.path.leading_colon.is_none()
-        && (segments.len() == 1 || (segments.len() == 2 && segments[0].ident == "self"))
-        && segments
-            .last()
-            .map_or(false, |s| s.ident == *name || s.ident == "Self")
+// Aliases are opaque to the derive. Follow direct, single-type wrapper
+// chains, but never descend into projections or associated type bindings.
+fn is_recursive(mut ty: &Type, name: &syn::Ident, generics: &Generics) -> bool {
+    loop {
+        ty = source_receiver(ty);
+        let Type::Path(p) = ty else { return false };
+        let segments = &p.path.segments;
+        if p.qself.is_some() || segments.is_empty() {
+            return false;
+        }
+        if p.path.leading_colon.is_none()
+            && (segments.len() == 1 || (segments.len() == 2 && segments[0].ident == "self"))
+            && segments
+                .last()
+                .map_or(false, |s| s.ident == *name || s.ident == "Self")
+        {
+            return true;
+        }
+        if segments.len() > 1
+            && (segments[0].ident == "Self"
+                || generics.type_params().any(|t| t.ident == segments[0].ident)
+                || segments
+                    .iter()
+                    .take(segments.len() - 1)
+                    .any(|s| !s.arguments.is_empty()))
+        {
+            return false;
+        }
+        let Some(mut args) = type_arguments(ty) else {
+            return false;
+        };
+        let (Some(inner), None) = (args.next(), args.next()) else {
+            return false;
+        };
+        ty = inner;
+    }
 }
 
 fn type_arguments(ty: &Type) -> Option<impl Iterator<Item = &Type>> {
@@ -88,6 +108,13 @@ fn standard_inner<'a>(ty: &'a Type, module: &str, name: &str) -> Option<&'a Type
         2 if segments[0].ident == module => {}
         3 if (segments[0].ident == "std" || segments[0].ident == library)
             && segments[1].ident == module => {}
+        4 if (segments[0].ident == "std" && matches!(name, "Box" | "Option")
+            || segments[0].ident == "core" && name == "Option")
+            && segments[1].ident == "prelude"
+            && matches!(
+                segments[2].ident.to_string().as_str(),
+                "v1" | "rust_2015" | "rust_2018" | "rust_2021" | "rust_2024" | "rust_future"
+            ) => {}
         _ => return None,
     }
     type_arguments(ty)?.next()
@@ -100,10 +127,35 @@ pub(crate) fn provider_types<'a>(
     if !cfg!(feature = "unstable-provider-api") {
         return vec![];
     }
+    // Request keys must be 'static. Unlike a turbofish, a where predicate
+    // cannot elide reference lifetimes. Function signatures have their own
+    // elision rules and must retain their higher-ranked inputs and outputs.
+    use syn::visit_mut::{self, VisitMut};
+    struct ProviderType;
+    impl VisitMut for ProviderType {
+        fn visit_type_reference_mut(&mut self, r: &mut syn::TypeReference) {
+            if r.lifetime.as_ref().map_or(true, |lt| lt.ident == "_") {
+                r.lifetime = Some(syn::parse_quote!('static));
+            }
+            visit_mut::visit_type_reference_mut(self, r);
+        }
+
+        fn visit_type_bare_fn_mut(&mut self, _: &mut syn::TypeBareFn) {}
+        fn visit_parenthesized_generic_arguments_mut(
+            &mut self,
+            _: &mut syn::ParenthesizedGenericArguments,
+        ) {
+        }
+    }
+
     types
         .into_iter()
         .filter(|ty| depends_on_generics(ty, generics))
-        .map(|ty| quote!(#ty: 'static))
+        .map(|ty| {
+            let mut ty = ty.clone();
+            ProviderType.visit_type_mut(&mut ty);
+            quote!(#ty: 'static)
+        })
         .collect()
 }
 
@@ -135,7 +187,7 @@ pub(crate) fn error(
         }
         let ty = source_receiver(ty);
         if depends_on_generics(ty, generics) {
-            if is_recursive(ty, error_name) {
+            if is_recursive(ty, error_name, generics) {
                 result.push(quote!(#ty: 'static));
             } else {
                 result.push(quote!(#ty: #root::AsErrorSource));
@@ -158,7 +210,7 @@ pub(crate) fn compat(
         .filter(|s| s.backtrace_delegate)
     {
         let ty = s.transformation.target_ty();
-        if depends_on_generics(ty, generics) && !is_recursive(ty, error_name) {
+        if depends_on_generics(ty, generics) && !is_recursive(ty, error_name, generics) {
             result.push(quote!(#ty: #root::ErrorCompat));
         }
     }
@@ -171,26 +223,23 @@ pub(crate) fn compat(
     result
 }
 
-// An alias or custom pointer may rely on method-call autoderef to an
-// explicitly bounded, possibly unsized pointee. Requiring the pointer
-// itself to implement AsErrorSource would exclude Box<dyn Error>.
-fn has_source_pointee(ty: &Type, generics: &Generics) -> bool {
-    let Some(mut types) = type_arguments(ty) else {
-        return false;
+// With an explicit empty Error override, source() already relies on
+// autoderef under the declared bounds. For an opaque pointer, require
+// rustc to verify the forwarding relationship on the constructor too.
+fn source_pointee<'a>(ty: &'a Type, generics: &Generics) -> Option<&'a syn::Ident> {
+    let mut types = type_arguments(ty)?;
+    let Type::Path(p) = types.next()? else {
+        return None;
     };
-    let Some(Type::Path(p)) = types.next() else {
-        return false;
-    };
-    let Some(name) = p.path.get_ident() else {
-        return false;
-    };
-    types.next().is_none() && is_source_pointee(name, generics)
+    let name = p.path.get_ident()?;
+    (types.next().is_none() && is_source_pointee(name, generics)).then_some(name)
 }
 
 pub(crate) fn construction(
     container: &FieldContainer,
     generics: &Generics,
     root: &dyn ToTokens,
+    error_bounds: Option<&[WherePredicate]>,
 ) -> Vec<TokenStream> {
     let mut result = vec![];
     let fields = container
@@ -215,8 +264,17 @@ pub(crate) fn construction(
                 source.transformation.target_ty()
             };
             let ty = source_receiver(ty);
-            if depends_on_generics(ty, generics) && !has_source_pointee(ty, generics) {
-                result.push(quote!(#ty: #root::AsErrorSource));
+            if depends_on_generics(ty, generics) {
+                match (
+                    container.selector_kind.is_whatever(),
+                    error_bounds,
+                    source_pointee(ty, generics),
+                ) {
+                    (false, Some([]), Some(inner)) => {
+                        result.push(quote!(#ty: ::core::ops::Deref<Target = #inner>));
+                    }
+                    _ => result.push(quote!(#ty: #root::AsErrorSource)),
+                }
             }
         }
     }
@@ -232,7 +290,30 @@ pub(crate) fn display<'a>(
     if let Some(explicit) = explicit {
         return Ok(explicit.iter().map(|p| quote!(#p)).collect());
     }
+    // Only combine references whose predicates differ solely by their
+    // outer lifetime. A reference can implement Display independently of
+    // its referent, and can supply the lifetime of a borrowed trait object.
     let mut bounds = BTreeMap::new();
+    let mut add = |ty: &Type, trait_name: syn::Ident| {
+        let ty = ungroup(ty);
+        let bound = quote!(#ty: ::core::fmt::#trait_name);
+        let Type::Reference(r) = ty else {
+            bounds.insert(bound.to_string(), bound);
+            return;
+        };
+        let elem = &r.elem;
+        let mutable = &r.mutability;
+        let key = quote!(& #mutable #elem: ::core::fmt::#trait_name).to_string();
+        bounds
+            .entry(key)
+            .and_modify(|previous| {
+                if previous.to_string() != bound.to_string() {
+                    let lt = crate::shared::fresh_lifetime(generics, &bound);
+                    *previous = quote!(for<#lt> &#lt #mutable #elem: ::core::fmt::#trait_name);
+                }
+            })
+            .or_insert(bound);
+    };
     for c in containers {
         if c.is_transparent {
             let ty = c
@@ -241,10 +322,8 @@ pub(crate) fn display<'a>(
                 .unwrap()
                 .transformation
                 .target_ty();
-            let ty = referent(ty);
-            if depends_on_generics(ty, generics) && !is_recursive(ty, error_name) {
-                let b = quote!(#ty: ::core::fmt::Display);
-                bounds.insert(b.to_string(), b);
+            if depends_on_generics(ty, generics) && !is_recursive(ty, error_name, generics) {
+                add(ty, syn::Ident::new("Display", c.name.span()));
             }
             continue;
         }
@@ -261,17 +340,21 @@ pub(crate) fn display<'a>(
         if let Some(s) = c.selector_kind.source_field() {
             fields.insert(s.name.to_string(), s.transformation.target_ty());
         }
-        // Concrete errors need no new inference, and retain existing diagnostics.
-        if !fields
-            .values()
-            .any(|ty| depends_on_generics(referent(ty), generics))
-        {
+        // A non-literal format needs an override only if its field types
+        // depend on generics beyond the outer borrow.
+        if !fields.values().any(|ty| depends_on_generics(ty, generics)) {
             continue;
         }
         let mut positional = vec![];
         let mut named = BTreeMap::new();
         let (format, span) = if let Some(d) = &c.display_format {
             let Some(Expr::Lit(l)) = d.exprs.first() else {
+                if !fields
+                    .values()
+                    .any(|ty| depends_on_generics(referent(ty), generics))
+                {
+                    continue;
+                }
                 return Err(syn::Error::new_spanned(&c.name, "cannot infer display bounds from a non-literal format string; specify #[snafu(display_bounds(...))]"));
             };
             let Lit::Str(s) = &l.lit else { continue };
@@ -304,20 +387,18 @@ pub(crate) fn display<'a>(
             let Some(ty) = field_name.as_ref().and_then(|n| fields.get(n)) else {
                 continue;
             };
-            let ty = referent(ty);
             if !depends_on_generics(ty, generics) {
                 continue;
             }
             // Match arms bind fields by reference; Pointer formats that reference
             // rather than requiring the referent to implement Pointer.
             if format_trait == "Pointer"
-                || (format_trait == "Display" && is_recursive(ty, error_name))
+                || (format_trait == "Display" && is_recursive(ty, error_name, generics))
             {
                 continue;
             }
             let trait_name = syn::Ident::new(format_trait, span);
-            let b = quote!(#ty: ::core::fmt::#trait_name);
-            bounds.insert(b.to_string(), b);
+            add(ty, trait_name);
         }
     }
     Ok(bounds.into_values().collect())
@@ -446,6 +527,36 @@ fn consume_count(s: &str) -> Result<&str, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recursive_wrappers_stop_at_projections() {
+        let name = syn::parse_quote!(Failure);
+        let generics = syn::parse_quote!(<T>);
+        for ty in [
+            "Link<Failure<T>>",
+            "Link<Box<self::Failure<T>>>",
+            "&'a Link<Next<Self>>",
+        ] {
+            assert!(
+                is_recursive(&syn::parse_str(ty).unwrap(), &name, &generics),
+                "{}",
+                ty
+            );
+        }
+        for ty in [
+            "T::Cause<Failure<T>>",
+            "<Self as Family>::Cause",
+            "Link<<T as Family>::Cause<Self>>",
+            "Box<dyn Related<Owner = Self>>",
+            "other::Failure<T>",
+        ] {
+            assert!(
+                !is_recursive(&syn::parse_str(ty).unwrap(), &name, &generics),
+                "{}",
+                ty
+            );
+        }
+    }
+
     #[test]
     fn format_arguments_and_flags() {
         assert_eq!(

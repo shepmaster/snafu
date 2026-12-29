@@ -260,3 +260,27 @@ mod qualified {
         assert!(error.source().unwrap().is::<other::Failure<u8>>());
     }
 }
+
+#[test]
+fn recursive_aliases_preserve_display_source_and_backtrace() {
+    type Link<T> = Box<T>;
+    type Next<T> = Link<T>;
+
+    #[derive(Debug, Snafu)]
+    enum ChainError<T> {
+        #[snafu(display("{value}"))]
+        End { value: T },
+        #[snafu(display("next {source}"))]
+        Next {
+            #[snafu(backtrace)]
+            source: Next<ChainError<T>>,
+        },
+    }
+
+    let end = ChainError::End { value: 42u8 };
+    let error: ChainError<u8> = NextSnafu.into_error(Box::new(end));
+    let erased: &dyn Error = &error;
+    assert_eq!(erased.to_string(), "next 42");
+    assert!(erased.source().unwrap().is::<Box<ChainError<u8>>>());
+    assert!(error.backtrace().is_none());
+}

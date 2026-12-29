@@ -758,18 +758,45 @@ pub mod display {
     }
 }
 
+pub(crate) fn fresh_lifetime(
+    generics: &syn::Generics,
+    tokens: &proc_macro2::TokenStream,
+) -> syn::Lifetime {
+    fn contains(tokens: proc_macro2::TokenStream, name: &str) -> bool {
+        tokens.into_iter().any(|token| match token {
+            proc_macro2::TokenTree::Ident(id) => id == name,
+            proc_macro2::TokenTree::Group(g) => contains(g.stream(), name),
+            _ => false,
+        })
+    }
+
+    let mut name = String::from("__snafu");
+    while generics.lifetimes().any(|p| p.lifetime.ident == name) || contains(tokens.clone(), &name)
+    {
+        name.push('_');
+    }
+    syn::Lifetime::new(&format!("'{}", name), proc_macro2::Span::call_site())
+}
+
 pub mod error {
     use super::{GenericsWithoutDefaults, StaticIdent};
     use crate::{FieldContainer, Provide, SourceField};
     use proc_macro2::TokenStream;
     use quote::{quote, ToTokens};
 
-    pub(crate) fn provide_lifetime(generics: &syn::Generics) -> syn::Lifetime {
-        let mut name = String::from("__snafu");
-        while generics.lifetimes().any(|p| p.lifetime.ident == name) {
-            name.push('_');
+    pub(crate) fn provide_method(
+        generics: &syn::Generics,
+        crate_root: &dyn ToTokens,
+        body: TokenStream,
+    ) -> TokenStream {
+        // Explicit expressions as well as field types may contain for<'a>
+        // binders. Inspect the actual method body, including macro arguments.
+        let lifetime = super::fresh_lifetime(generics, &body);
+        quote! {
+            fn provide<#lifetime>(&#lifetime self, #PROVIDE_ARG: &mut #crate_root::error::Request<#lifetime>) {
+                #body
+            }
         }
-        syn::Lifetime::new(&format!("'{}", name), proc_macro2::Span::call_site())
     }
 
     impl FieldContainer {
@@ -830,14 +857,12 @@ pub mod error {
             };
 
             let provide_fn = if cfg!(feature = "unstable-provider-api") {
-                let lifetime = provide_lifetime(original_generics.generics);
-                Some(quote! {
-                    fn provide<#lifetime>(&#lifetime self, #PROVIDE_ARG: &mut #crate_root::error::Request<#lifetime>) {
-                        match *self {
-                            #(#provide_arms,)*
-                        };
-                    }
-                })
+                let body = quote! {
+                    match *self {
+                        #(#provide_arms,)*
+                    };
+                };
+                Some(provide_method(original_generics.generics, crate_root, body))
             } else {
                 None
             };

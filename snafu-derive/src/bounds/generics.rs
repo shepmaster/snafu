@@ -1,4 +1,5 @@
 //! Find free uses of the error's generic parameters in a field type.
+use proc_macro2::{TokenStream, TokenTree};
 use syn::{
     visit::{self, Visit},
     GenericArgument, GenericParam, Generics, Ident, Item, Path, Type, WherePredicate,
@@ -19,6 +20,7 @@ pub(super) fn depends_on_generics(ty: &Type, generics: &Generics) -> bool {
     visitor.found
 }
 
+#[derive(Clone)]
 struct FreeNames<'g, 'ast> {
     generics: &'g Generics,
     bound_lifetimes: Vec<&'ast Ident>,
@@ -34,6 +36,37 @@ impl FreeNames<'_, '_> {
 
     fn is_const(&self, name: &Ident) -> bool {
         !self.local_values.contains(&name) && self.generics.const_params().any(|p| p.ident == *name)
+    }
+
+    fn is_lifetime(&self, name: &Ident) -> bool {
+        !self.bound_lifetimes.contains(&name)
+            && self.generics.lifetimes().any(|p| p.lifetime.ident == *name)
+    }
+
+    // Macro input need not be Rust syntax. Keep the surrounding bindings
+    // and distinguish lifetimes from type and value identifiers.
+    fn macro_uses_generic(&self, tokens: TokenStream) -> bool {
+        let mut apostrophe = false;
+        let mut colons = 0;
+        for token in tokens {
+            match &token {
+                TokenTree::Group(g) if self.macro_uses_generic(g.stream()) => return true,
+                TokenTree::Ident(i) if apostrophe && self.is_lifetime(i) => return true,
+                TokenTree::Ident(i)
+                    if !apostrophe && colons < 2 && (self.is_type(i) || self.is_const(i)) =>
+                {
+                    return true
+                }
+                _ => {}
+            }
+            apostrophe = matches!(&token, TokenTree::Punct(p) if p.as_char() == '\'');
+            colons = if matches!(&token, TokenTree::Punct(p) if p.as_char() == ':') {
+                colons + 1
+            } else {
+                0
+            };
+        }
+        false
     }
 }
 
@@ -79,11 +112,19 @@ impl<'ast> Visit<'ast> for FreeNames<'_, 'ast> {
     }
 
     fn visit_lifetime(&mut self, lt: &'ast syn::Lifetime) {
-        self.found |= !self.bound_lifetimes.contains(&&lt.ident)
-            && self
-                .generics
-                .lifetimes()
-                .any(|p| p.lifetime.ident == lt.ident);
+        self.found |= self.is_lifetime(&lt.ident);
+    }
+
+    fn visit_type_macro(&mut self, m: &'ast syn::TypeMacro) {
+        let tokens = &m.mac.tokens;
+        if let Ok(arg) = syn::parse2::<GenericArgument>(tokens.clone()) {
+            // Preserve local paths and binders when the input is itself a type.
+            let mut nested = self.clone();
+            nested.visit_generic_argument(&arg);
+            self.found |= nested.found;
+        } else {
+            self.found |= self.macro_uses_generic(tokens.clone());
+        }
     }
 
     fn visit_bound_lifetimes(&mut self, binder: &'ast syn::BoundLifetimes) {
@@ -191,6 +232,10 @@ mod tests {
     fn only_free_names_in_the_matching_namespace_count() {
         let generics: Generics = syn::parse_quote!(<'a, T, const N: usize>);
         for ty in [
+            "id!(external::T)",
+            "id!(for<'a> fn(&'a ()))",
+            "for<'a> fn(ty!(key => 'a))",
+            "[u8; { type T = u8; size_of::<id!(T)>() }]",
             "external::T",
             "::T::Item",
             "&'T ()",
@@ -209,6 +254,11 @@ mod tests {
             );
         }
         for ty in [
+            "id!(T)",
+            "id!(N)",
+            "ty!(key => (T))",
+            "ty!(key => 'a)",
+            "ty!(key => N)",
             "T::Item",
             "<T as Family>::Cause",
             "external::T<T>",
