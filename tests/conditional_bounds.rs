@@ -428,3 +428,306 @@ fn display_constraints_follow_used_field_types() {
     // Only the source needs to support 'static error erasure, not the context.
     assert!(e.source().unwrap().is::<std::io::Error>());
 }
+
+#[test]
+fn reference_formatting_is_independent_of_borrow_lifetimes() {
+    #[derive(Debug, Snafu)]
+    #[snafu(display("{left} -> {right}"))]
+    struct MismatchError<'a, 'b> {
+        left: &'a str,
+        right: &'b str,
+    }
+
+    #[derive(Debug, Snafu)]
+    enum SideError<'a, 'b, T> {
+        #[snafu(display("{value} {value:?} {value:x}"))]
+        Left { value: &'a T },
+        #[snafu(display("{value} {value:?} {value:x}"))]
+        Right { value: &'b T },
+    }
+
+    let text = String::from("new");
+    let mismatch = MismatchError {
+        left: "old",
+        right: &text,
+    };
+    assert_eq!(mismatch.to_string(), "old -> new");
+    assert_eq!(SideError::Left { value: &10 }.to_string(), "10 10 a");
+    assert_eq!(SideError::Right { value: &11 }.to_string(), "11 11 b");
+}
+
+#[test]
+#[allow(non_snake_case)] // The local lifetime deliberately matches the type parameter.
+fn qualified_names_and_local_binders_do_not_capture_type_parameters() {
+    mod external {
+        pub type T = Box<dyn std::error::Error>;
+    }
+
+    #[derive(Debug, Snafu)]
+    enum ScopedError<T> {
+        Wrapped {
+            source: external::T,
+        },
+        #[snafu(display(concat!("local", " names")))]
+        Local {
+            callback: for<'T> fn(&'T ()),
+            array: [u8; {
+                type T = u8;
+                core::mem::size_of::<T>()
+            }],
+        },
+        Other {
+            value: T,
+        },
+    }
+
+    let error: ScopedError<u8> = WrappedSnafu.into_error(Box::new(std::io::Error::other("io")));
+    assert!(error.source().unwrap().is::<std::io::Error>());
+    let local = ScopedError::<u8>::Local {
+        callback: |_| {},
+        array: [0],
+    };
+    assert_eq!(local.to_string(), "local names");
+    let _: ScopedError<u8> = OtherSnafu { value: 1u8 }.build();
+}
+
+#[test]
+fn projected_sources_keep_each_diagnostic_capability() {
+    trait Family {
+        type Cause;
+    }
+
+    #[derive(Debug, Snafu)]
+    #[snafu(display("cause {source}"))]
+    struct RecordError<T> {
+        #[snafu(backtrace)]
+        source: <Self as Family>::Cause,
+        data: T,
+    }
+
+    impl<T> Family for RecordError<T> {
+        type Cause = T;
+    }
+
+    #[derive(Debug, Snafu)]
+    #[snafu(display("leaf"))]
+    struct LeafError;
+
+    let record: RecordError<LeafError> = RecordSnafu { data: LeafError }.into_error(LeafError);
+    assert_eq!(record.to_string(), "cause leaf");
+    assert!(record.source().unwrap().is::<LeafError>());
+    assert!(record.backtrace().is_none());
+}
+
+#[test]
+fn implicit_fields_use_the_declared_pointee_capability() {
+    type Owned<T> = Box<T>;
+
+    #[derive(Debug, Snafu)]
+    #[snafu(error_bounds())]
+    struct AliasedError<T: ?Sized + snafu::AsErrorSource> {
+        source: Owned<T>,
+        backtrace: snafu::Backtrace,
+        #[snafu(implicit)]
+        marker: SourceMarker,
+    }
+
+    let source: Box<dyn Error> = Box::new(std::io::Error::other("original"));
+    let error: AliasedError<dyn Error> = AliasedSnafu.into_error(source);
+    assert!(error.source().unwrap().is::<std::io::Error>());
+    assert!(error.backtrace().is_some());
+}
+
+#[test]
+fn whatever_generates_implicit_fields_before_transforming_the_source() {
+    use snafu::FromString;
+
+    #[derive(Debug)]
+    struct Saved<E>(E);
+
+    #[derive(Debug, Snafu)]
+    #[snafu(display("original"))]
+    struct LeafError;
+
+    impl fmt::Display for Saved<LeafError> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("saved")
+        }
+    }
+    impl Error for Saved<LeafError> {}
+
+    #[derive(Debug, Snafu)]
+    #[snafu(whatever, display("{message}"))]
+    struct MessageError<E> {
+        #[snafu(source(from(E, |e| Some(Saved(e)))))]
+        source: Option<Saved<E>>,
+        message: String,
+        #[snafu(implicit)]
+        marker: SourceMarker,
+    }
+
+    let error = MessageError::with_source(std::io::Error::other("original"), "message".into());
+    assert_eq!(error.to_string(), "message");
+    assert_eq!(error.source.unwrap().0.to_string(), "original");
+
+    let reportable = MessageError::with_source(LeafError, "message".into());
+    let stored = reportable.source().unwrap();
+    assert!(stored.is::<Saved<LeafError>>());
+    assert_eq!(stored.to_string(), "saved");
+}
+
+#[cfg(feature = "unstable-provider-api")]
+#[test]
+fn generic_providers_follow_the_fields_used_by_provide() {
+    use std::error::request_ref;
+
+    #[derive(Debug, Snafu)]
+    struct TracedError<B> {
+        backtrace: B,
+    }
+
+    #[derive(Debug, Snafu)]
+    enum DetailsError<T, B> {
+        Details {
+            #[snafu(provide)]
+            data: T,
+        },
+        Trace {
+            backtrace: B,
+        },
+    }
+
+    let traced: TracedError<snafu::Backtrace> = TracedSnafu.build();
+    assert!(request_ref::<snafu::Backtrace>(&traced).is_some());
+    let details: DetailsError<u32, snafu::Backtrace> = DetailsSnafu { data: 42u32 }.build();
+    assert_eq!(request_ref::<u32>(&details), Some(&42));
+    let trace: DetailsError<u32, snafu::Backtrace> = TraceSnafu.build();
+    assert!(request_ref::<snafu::Backtrace>(&trace).is_some());
+}
+
+#[test]
+fn associated_bindings_can_refer_to_self_without_forwarding_display() {
+    trait Related: fmt::Debug {
+        type Owner;
+    }
+
+    #[derive(Debug, Snafu)]
+    #[snafu(display("{relation}"))]
+    struct RelatedError<T> {
+        relation: Box<dyn Related<Owner = Self>>,
+        value: T,
+    }
+
+    impl<T: fmt::Display> fmt::Display for dyn Related<Owner = RelatedError<T>> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("related")
+        }
+    }
+
+    #[derive(Debug)]
+    struct Relation;
+    impl Related for Relation {
+        type Owner = RelatedError<u32>;
+    }
+
+    let error = RelatedError {
+        relation: Box::new(Relation),
+        value: 1u32,
+    };
+    assert_eq!(error.to_string(), "related");
+}
+
+#[test]
+fn implicit_fields_follow_custom_pointer_deref_with_where_bounds() {
+    #[derive(Debug)]
+    struct Pointer<'ctx, T: ?Sized>(&'ctx T);
+    impl<T: ?Sized> core::ops::Deref for Pointer<'_, T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            self.0
+        }
+    }
+
+    #[derive(Debug, Snafu)]
+    #[snafu(error_bounds())]
+    struct IndirectError<'ctx, T: ?Sized>
+    where
+        T: snafu::AsErrorSource,
+    {
+        source: Pointer<'ctx, T>,
+        #[snafu(implicit)]
+        marker: SourceMarker,
+    }
+
+    let original = std::io::Error::other("original");
+    let error: IndirectError<'_, dyn Error> = IndirectSnafu.into_error(Pointer(&original));
+    assert!(error.source().unwrap().is::<std::io::Error>());
+}
+
+#[cfg(feature = "unstable-provider-api")]
+#[test]
+fn only_enabled_providers_add_bounds_to_error() {
+    use std::error::request_ref;
+
+    #[derive(Debug, Snafu)]
+    #[snafu(provide(ref, T => data))]
+    struct ExplicitError<T, B> {
+        data: T,
+        #[snafu(provide(false))]
+        backtrace: B,
+    }
+
+    let error = ExplicitError {
+        data: 17u16,
+        backtrace: (),
+    };
+    assert_eq!(request_ref::<u16>(&error), Some(&17));
+    assert!(request_ref::<snafu::Backtrace>(&error).is_none());
+
+    #[derive(Debug, Snafu)]
+    #[snafu(source(from(exact)), provide(ref, E => v))]
+    struct PublicError<E>(E);
+
+    let error = PublicError(std::io::Error::other("io"));
+    assert_eq!(
+        request_ref::<std::io::Error>(&error).unwrap().to_string(),
+        "io"
+    );
+
+    #[derive(Debug, Snafu)]
+    struct ConvertedError<E> {
+        #[snafu(provide, source(from(E, Box::new)))]
+        source: Box<E>,
+    }
+
+    let error: ConvertedError<_> = ConvertedSnafu.into_error(std::io::Error::other("boxed"));
+    assert_eq!(
+        request_ref::<std::io::Error>(&error).unwrap().to_string(),
+        "boxed"
+    );
+}
+
+#[test]
+fn const_arguments_are_generic_even_without_braces() {
+    #[derive(Debug)]
+    struct Buffer<const N: usize>([u8; N]);
+
+    impl fmt::Display for Buffer<1> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0[0].fmt(f)
+        }
+    }
+
+    #[derive(Debug, Snafu)]
+    #[snafu(display("{buffer}"))]
+    struct BufferError<const N: usize> {
+        buffer: Buffer<N>,
+    }
+
+    let error: BufferError<1> = BufferSnafu {
+        buffer: Buffer([7]),
+    }
+    .build();
+    assert_eq!(error.to_string(), "7");
+    let _: BufferError<0> = BufferSnafu { buffer: Buffer([]) }.build();
+}

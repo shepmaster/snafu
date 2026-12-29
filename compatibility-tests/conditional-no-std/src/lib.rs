@@ -62,3 +62,33 @@ mod recursive {
 
 #[cfg(feature = "alloc")]
 pub use recursive::{source_chain as recursive_source_chain, Recursive};
+
+#[derive(Debug, Snafu)]
+#[snafu(display("{left} -> {right}"))]
+pub struct ComparisonError<'a, 'b, T> {
+    pub left: &'a T,
+    pub right: &'b T,
+}
+
+#[derive(Debug, Snafu)]
+pub struct TracedError<B> {
+    pub backtrace: B,
+}
+
+#[derive(Debug, Snafu)]
+pub enum DetailsError<T, B> {
+    Details {
+        #[snafu(provide)]
+        data: T,
+    },
+    Trace {
+        backtrace: B,
+    },
+}
+
+pub fn diagnostics(data: u32) {
+    let traced: TracedError<snafu::Backtrace> = TracedSnafu.build();
+    let _: &dyn snafu::Error = &traced;
+    let details: DetailsError<u32, snafu::Backtrace> = DetailsSnafu { data }.build();
+    let _: &dyn snafu::Error = &details;
+}

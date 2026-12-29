@@ -1,109 +1,148 @@
 //! Bounds belong to the generated capability, not to the error type or its constructors.
 use crate::FieldContainer;
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use syn::{Expr, GenericArgument, Generics, Lit, PathArguments, Type, WherePredicate};
 
-fn depends_on_generics(ty: &Type, generics: &Generics) -> bool {
-    let names: BTreeSet<_> = generics
-        .params
-        .iter()
-        .map(|p| match p {
-            syn::GenericParam::Type(p) => p.ident.to_string(),
-            syn::GenericParam::Lifetime(p) => p.lifetime.ident.to_string(),
-            syn::GenericParam::Const(p) => p.ident.to_string(),
-        })
-        .collect();
-    fn contains(tokens: TokenStream, names: &BTreeSet<String>) -> bool {
-        tokens.into_iter().any(|t| match t {
-            TokenTree::Ident(i) => names.contains(&i.to_string()),
-            TokenTree::Group(g) => contains(g.stream(), names),
-            _ => false,
-        })
+mod generics;
+use generics::{depends_on_generics, is_source_pointee};
+
+fn ungroup(mut ty: &Type) -> &Type {
+    loop {
+        ty = match ty {
+            Type::Group(g) => &g.elem,
+            Type::Paren(p) => &p.elem,
+            _ => return ty,
+        };
     }
-    contains(ty.to_token_stream(), &names)
 }
 
-// A bound on the implementation being generated would make trait selection
-// depend on itself. The implementation body can use that implementation instead.
-fn contains_self(ty: &Type, name: &syn::Ident) -> bool {
-    struct FindSelf<'a> {
-        name: &'a syn::Ident,
-        found: bool,
+// Formatting traits (except Pointer) forward through &T and &mut T.
+// Keeping the reference lifetime in the predicate can give rustc multiple
+// indistinguishable candidates across fields or variants.
+fn referent(mut ty: &Type) -> &Type {
+    while let Type::Reference(r) = ungroup(ty) {
+        ty = &r.elem;
     }
-    impl syn::visit_mut::VisitMut for FindSelf<'_> {
-        fn visit_type_path_mut(&mut self, path: &mut syn::TypePath) {
-            // Qualified paths can refer to a different type with the same
-            // final name. Only these paths identify the current type locally.
-            let segments = &path.path.segments;
-            let local = path.path.leading_colon.is_none()
-                && (segments.len() == 1 || (segments.len() == 2 && segments[0].ident == "self"));
-            if path.qself.is_none()
-                && local
-                && segments
-                    .last()
-                    .map_or(false, |s| s.ident == *self.name || s.ident == "Self")
-            {
-                self.found = true;
-            }
-            syn::visit_mut::visit_type_path_mut(self, path);
+    ungroup(ty)
+}
+
+fn source_receiver(mut ty: &Type) -> &Type {
+    loop {
+        ty = referent(ty);
+        match standard_inner(ty, "boxed", "Box")
+            .or_else(|| standard_inner(ty, "sync", "Arc"))
+            .or_else(|| standard_inner(ty, "rc", "Rc"))
+        {
+            Some(inner) => ty = inner,
+            None => return ty,
         }
     }
-    let mut visitor = FindSelf { name, found: false };
-    syn::visit_mut::VisitMut::visit_type_mut(&mut visitor, &mut ty.clone());
-    visitor.found
 }
 
-fn inner_type<'a>(ty: &'a Type, name: &str) -> Option<&'a Type> {
-    let Type::Path(p) = ty else { return None };
-    let last = p.path.segments.last()?;
-    if last.ident != name {
-        return None;
-    }
-    let PathArguments::AngleBracketed(args) = &last.arguments else {
+// Only a forwarding chain to the error itself creates a circular obligation.
+// A projection on Self or another type parameterized by Self is independent.
+fn is_recursive(ty: &Type, name: &syn::Ident) -> bool {
+    let Type::Path(p) = source_receiver(ty) else {
+        return false;
+    };
+    let segments = &p.path.segments;
+    p.qself.is_none()
+        && p.path.leading_colon.is_none()
+        && (segments.len() == 1 || (segments.len() == 2 && segments[0].ident == "self"))
+        && segments
+            .last()
+            .map_or(false, |s| s.ident == *name || s.ident == "Self")
+}
+
+fn type_arguments(ty: &Type) -> Option<impl Iterator<Item = &Type>> {
+    let Type::Path(p) = ungroup(ty) else {
         return None;
     };
-    args.args.iter().find_map(|arg| match arg {
+    if p.qself.is_some() {
+        return None;
+    }
+    let PathArguments::AngleBracketed(args) = &p.path.segments.last()?.arguments else {
+        return None;
+    };
+    Some(args.args.iter().filter_map(|arg| match arg {
         GenericArgument::Type(t) => Some(t),
         _ => None,
-    })
+    }))
 }
 
-pub(crate) fn source(
+// Unqualified imports are conventional. A qualified path such as
+// other::Box<Self> or T::Box<Self> need not forward to its argument.
+fn standard_inner<'a>(ty: &'a Type, module: &str, name: &str) -> Option<&'a Type> {
+    let Type::Path(p) = ungroup(ty) else {
+        return None;
+    };
+    let segments = &p.path.segments;
+    if segments.last()?.ident != name {
+        return None;
+    }
+    let library = if name == "Option" { "core" } else { "alloc" };
+    match segments.len() {
+        1 if p.path.leading_colon.is_none() => {}
+        2 if segments[0].ident == module => {}
+        3 if (segments[0].ident == "std" || segments[0].ident == library)
+            && segments[1].ident == module => {}
+        _ => return None,
+    }
+    type_arguments(ty)?.next()
+}
+
+pub(crate) fn provider_types<'a>(
+    types: impl IntoIterator<Item = &'a Type>,
+    generics: &Generics,
+) -> Vec<TokenStream> {
+    if !cfg!(feature = "unstable-provider-api") {
+        return vec![];
+    }
+    types
+        .into_iter()
+        .filter(|ty| depends_on_generics(ty, generics))
+        .map(|ty| quote!(#ty: 'static))
+        .collect()
+}
+
+pub(crate) fn error(
     container: &FieldContainer,
     generics: &Generics,
     root: &dyn ToTokens,
-    error_name: Option<&syn::Ident>,
+    error_name: &syn::Ident,
 ) -> Vec<TokenStream> {
-    let Some(source) = container.selector_kind.source_field() else {
-        return vec![];
-    };
-    let mut ty = source.transformation.target_ty();
-    if container.selector_kind.is_whatever() {
-        // Whatever stores Option<S>; source() formats the contained S.
-        ty = inner_type(ty, "Option").unwrap_or(ty);
-    }
-    if !depends_on_generics(ty, generics) {
-        return vec![];
-    }
-    // Preserve method-call autoderef for the standard source wrappers.
-    loop {
-        match ty {
-            Type::Reference(r) => ty = &r.elem,
-            _ => match inner_type(ty, "Box")
-                .or_else(|| inner_type(ty, "Arc"))
-                .or_else(|| inner_type(ty, "Rc"))
-            {
-                Some(inner) => ty = inner,
-                None => break,
-            },
+    let mut result = vec![];
+    if cfg!(feature = "unstable-provider-api") {
+        let types = container
+            .provided_refs()
+            .map(|(ty, _)| ty)
+            .chain(container.provides().iter().map(|p| &p.ty));
+        result.extend(provider_types(types, generics));
+        if let Some(f) = container.provided_backtrace() {
+            let ty = &f.ty;
+            if depends_on_generics(ty, generics) {
+                result.push(quote!(#ty: #root::AsBacktrace));
+            }
         }
     }
-    if error_name.map_or(false, |name| contains_self(ty, name)) {
-        return vec![quote!(#ty: 'static)];
+    if let Some(source) = container.selector_kind.source_field() {
+        let mut ty = source.transformation.target_ty();
+        if container.selector_kind.is_whatever() {
+            // source() borrows the stored Option's contents.
+            ty = standard_inner(ty, "option", "Option").unwrap_or(ty);
+        }
+        let ty = source_receiver(ty);
+        if depends_on_generics(ty, generics) {
+            if is_recursive(ty, error_name) {
+                result.push(quote!(#ty: 'static));
+            } else {
+                result.push(quote!(#ty: #root::AsErrorSource));
+            }
+        }
     }
-    vec![quote!(#ty: #root::AsErrorSource)]
+    result
 }
 
 pub(crate) fn compat(
@@ -119,7 +158,7 @@ pub(crate) fn compat(
         .filter(|s| s.backtrace_delegate)
     {
         let ty = s.transformation.target_ty();
-        if depends_on_generics(ty, generics) && !contains_self(ty, error_name) {
+        if depends_on_generics(ty, generics) && !is_recursive(ty, error_name) {
             result.push(quote!(#ty: #root::ErrorCompat));
         }
     }
@@ -130,6 +169,22 @@ pub(crate) fn compat(
         }
     }
     result
+}
+
+// An alias or custom pointer may rely on method-call autoderef to an
+// explicitly bounded, possibly unsized pointee. Requiring the pointer
+// itself to implement AsErrorSource would exclude Box<dyn Error>.
+fn has_source_pointee(ty: &Type, generics: &Generics) -> bool {
+    let Some(mut types) = type_arguments(ty) else {
+        return false;
+    };
+    let Some(Type::Path(p)) = types.next() else {
+        return false;
+    };
+    let Some(name) = p.path.get_ident() else {
+        return false;
+    };
+    types.next().is_none() && is_source_pointee(name, generics)
 }
 
 pub(crate) fn construction(
@@ -151,7 +206,19 @@ pub(crate) fn construction(
     // generate_with_source really consumes a dyn Error. Keep that requirement
     // only for constructors that request implicit data; do not discard its source.
     if !container.implicit_fields.is_empty() || container.backtrace_field.is_some() {
-        result.extend(source(container, generics, root, None));
+        if let Some(source) = container.selector_kind.source_field() {
+            // FromString generates implicit data before conversion. IntoError
+            // and From first convert the input to the stored source type.
+            let ty = if container.selector_kind.is_whatever() {
+                source.transformation.source_ty()
+            } else {
+                source.transformation.target_ty()
+            };
+            let ty = source_receiver(ty);
+            if depends_on_generics(ty, generics) && !has_source_pointee(ty, generics) {
+                result.push(quote!(#ty: #root::AsErrorSource));
+            }
+        }
     }
     result
 }
@@ -174,7 +241,8 @@ pub(crate) fn display<'a>(
                 .unwrap()
                 .transformation
                 .target_ty();
-            if depends_on_generics(ty, generics) && !contains_self(ty, error_name) {
+            let ty = referent(ty);
+            if depends_on_generics(ty, generics) && !is_recursive(ty, error_name) {
                 let b = quote!(#ty: ::core::fmt::Display);
                 bounds.insert(b.to_string(), b);
             }
@@ -194,7 +262,10 @@ pub(crate) fn display<'a>(
             fields.insert(s.name.to_string(), s.transformation.target_ty());
         }
         // Concrete errors need no new inference, and retain existing diagnostics.
-        if !fields.values().any(|ty| depends_on_generics(ty, generics)) {
+        if !fields
+            .values()
+            .any(|ty| depends_on_generics(referent(ty), generics))
+        {
             continue;
         }
         let mut positional = vec![];
@@ -233,13 +304,14 @@ pub(crate) fn display<'a>(
             let Some(ty) = field_name.as_ref().and_then(|n| fields.get(n)) else {
                 continue;
             };
+            let ty = referent(ty);
             if !depends_on_generics(ty, generics) {
                 continue;
             }
             // Match arms bind fields by reference; Pointer formats that reference
             // rather than requiring the referent to implement Pointer.
             if format_trait == "Pointer"
-                || (format_trait == "Display" && contains_self(ty, error_name))
+                || (format_trait == "Display" && is_recursive(ty, error_name))
             {
                 continue;
             }

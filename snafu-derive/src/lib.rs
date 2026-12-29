@@ -307,6 +307,9 @@ struct ExpandSelfVisitor {
 }
 
 impl syn::visit_mut::VisitMut for ExpandSelfVisitor {
+    // An item inside a const expression has its own Self.
+    fn visit_item_mut(&mut self, _: &mut syn::Item) {}
+
     fn visit_type_path_mut(&mut self, node: &mut syn::TypePath) {
         // Terminate on `Self` nodes.
         if node.qself.is_none() && node.path.is_ident(SELF_TYPE) {
@@ -327,14 +330,10 @@ impl syn::visit_mut::VisitMut for ExpandSelfVisitor {
 /// context selector. Instead, we eagerly resolve `Self` to the name
 /// of the original type.
 fn expand_self(mut input: syn::DeriveInput) -> syn::DeriveInput {
+    let name = &input.ident;
+    let (_, args, _) = input.generics.split_for_impl();
     let mut v = ExpandSelfVisitor {
-        self_ty: syn::TypePath {
-            qself: None,
-            // We don't need to worry about fully qualifying the original type
-            // name because we either refer to it from the same module, or from
-            // a child module that imports everything from the parent module.
-            path: input.ident.clone().into(),
-        },
+        self_ty: syn::parse_quote!(#name #args),
     };
     syn::visit_mut::visit_derive_input_mut(&mut v, &mut input);
     input
@@ -691,12 +690,7 @@ impl<'a> quote::ToTokens for ErrorImpl<'a> {
             where_clauses.extend(explicit.iter().map(|p| quote!(#p)));
         } else {
             for c in &self.0.variants {
-                where_clauses.extend(bounds::source(
-                    c,
-                    &self.0.generics,
-                    crate_root,
-                    Some(&self.0.name),
-                ));
+                where_clauses.extend(bounds::error(c, &self.0.generics, crate_root, &self.0.name));
             }
         }
         let error_impl = Error {
@@ -797,12 +791,7 @@ impl NamedStructInfo {
                 .as_ref()
                 .map(|b| b.iter().map(|p| quote!(#p)).collect())
                 .unwrap_or_else(|| {
-                    bounds::source(
-                        field_container,
-                        &self.generics,
-                        &**crate_root,
-                        Some(self.name()),
-                    )
+                    bounds::error(field_container, &self.generics, &**crate_root, self.name())
                 }),
         );
         let mut compat_bounds = where_clauses.clone();
@@ -989,7 +978,14 @@ impl TupleStructInfo {
             .unwrap_or_else(|| vec![quote!(#inner_type: ::core::fmt::Display)]);
         let error_bounds = error_bounds
             .map(|b| b.into_iter().map(|p| quote!(#p)).collect::<Vec<_>>())
-            .unwrap_or_else(|| vec![quote!(#inner_type: #crate_root::Error)]);
+            .unwrap_or_else(|| {
+                let mut predicates = vec![quote!(#inner_type: #crate_root::Error)];
+                predicates.extend(bounds::provider_types(
+                    provides.iter().map(|p| &p.ty),
+                    &generics,
+                ));
+                predicates
+            });
         let error_compat_bounds = error_compat_bounds
             .map(|b| b.into_iter().map(|p| quote!(#p)).collect::<Vec<_>>())
             .unwrap_or_else(|| vec![quote!(#inner_type: #crate_root::ErrorCompat)]);
@@ -1023,9 +1019,10 @@ impl TupleStructInfo {
             use shared::error::PROVIDE_ARG;
 
             let explicit_calls = shared::error::quote_provides(&provides);
+            let lifetime = shared::error::provide_lifetime(generics.generics);
 
             Some(quote! {
-                fn provide<'a>(&'a self, #PROVIDE_ARG: &mut #crate_root::error::Request<'a>) {
+                fn provide<#lifetime>(&#lifetime self, #PROVIDE_ARG: &mut #crate_root::error::Request<#lifetime>) {
                     match self {
                         Self(v) => {
                             #(#explicit_calls;)*
