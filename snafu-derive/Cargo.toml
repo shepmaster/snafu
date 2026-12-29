@@ -32,5 +32,6 @@ features = [
     "parsing",
     "printing",
     "proc-macro",
+    "visit",
     "visit-mut",
 ]

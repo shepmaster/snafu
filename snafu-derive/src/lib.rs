@@ -6,6 +6,7 @@ use proc_macro::TokenStream;
 use quote::quote;
 use std::collections::BTreeSet;
 
+mod bounds;
 mod parse;
 mod shared;
 
@@ -41,6 +42,9 @@ enum SnafuInfo {
 }
 
 struct EnumInfo {
+    display_bounds: Option<Vec<syn::WherePredicate>>,
+    error_bounds: Option<Vec<syn::WherePredicate>>,
+    error_compat_bounds: Option<Vec<syn::WherePredicate>>,
     crate_root: UserInput,
     name: syn::Ident,
     generics: syn::Generics,
@@ -52,6 +56,9 @@ struct EnumInfo {
 
 /// A struct or enum variant, with named fields.
 struct FieldContainer {
+    display_bounds: Option<Vec<syn::WherePredicate>>,
+    error_bounds: Option<Vec<syn::WherePredicate>>,
+    error_compat_bounds: Option<Vec<syn::WherePredicate>>,
     name: syn::Ident,
     backtrace_field: Option<Field>,
     implicit_fields: Vec<Field>,
@@ -194,6 +201,9 @@ struct NamedStructInfo {
 }
 
 struct TupleStructInfo {
+    display_bounds: Option<Vec<syn::WherePredicate>>,
+    error_bounds: Option<Vec<syn::WherePredicate>>,
+    error_compat_bounds: Option<Vec<syn::WherePredicate>>,
     crate_root: UserInput,
     name: syn::Ident,
     generics: syn::Generics,
@@ -297,6 +307,9 @@ struct ExpandSelfVisitor {
 }
 
 impl syn::visit_mut::VisitMut for ExpandSelfVisitor {
+    // An item inside a const expression has its own Self.
+    fn visit_item_mut(&mut self, _: &mut syn::Item) {}
+
     fn visit_type_path_mut(&mut self, node: &mut syn::TypePath) {
         // Terminate on `Self` nodes.
         if node.qself.is_none() && node.path.is_ident(SELF_TYPE) {
@@ -317,14 +330,10 @@ impl syn::visit_mut::VisitMut for ExpandSelfVisitor {
 /// context selector. Instead, we eagerly resolve `Self` to the name
 /// of the original type.
 fn expand_self(mut input: syn::DeriveInput) -> syn::DeriveInput {
+    let name = &input.ident;
+    let (_, args, _) = input.generics.split_for_impl();
     let mut v = ExpandSelfVisitor {
-        self_ty: syn::TypePath {
-            qself: None,
-            // We don't need to worry about fully qualifying the original type
-            // name because we either refer to it from the same module, or from
-            // a child module that imports everything from the parent module.
-            path: input.ident.clone().into(),
-        },
+        self_ty: syn::parse_quote!(#name #args),
     };
     syn::visit_mut::visit_derive_input_mut(&mut v, &mut input);
     input
@@ -555,6 +564,13 @@ impl<'a> quote::ToTokens for ContextSelector<'a> {
             enum_name, variant_name,
         );
 
+        let mut where_clauses = self.0.provided_where_clauses();
+        where_clauses.extend(bounds::construction(
+            self.1,
+            &self.0.generics,
+            &self.0.crate_root,
+            self.0.error_bounds.as_deref(),
+        ));
         let context_selector = ContextSelector {
             backtrace_field: self.1.backtrace_field.as_ref(),
             implicit_fields: &self.1.implicit_fields,
@@ -569,7 +585,7 @@ impl<'a> quote::ToTokens for ContextSelector<'a> {
             selector_base_name: variant_name,
             user_fields: selector_kind.user_fields(),
             visibility: selector_visibility,
-            where_clauses: &self.0.provided_where_clauses(),
+            where_clauses: &where_clauses,
             default_suffix,
         };
 
@@ -611,11 +627,24 @@ impl<'a> quote::ToTokens for DisplayImpl<'a> {
             })
             .collect();
 
+        let mut where_clauses = self.0.provided_where_clauses();
+        match bounds::display(
+            &self.0.name,
+            &self.0.variants,
+            &self.0.generics,
+            self.0.display_bounds.as_deref(),
+        ) {
+            Ok(b) => where_clauses.extend(b),
+            Err(e) => {
+                stream.extend(e.to_compile_error());
+                return;
+            }
+        }
         let display = Display {
             arms: &arms,
             original_generics: shared::GenericsWithoutDefaults::new(self.0.generics()),
             parameterized_error_name: &self.0.parameterized_name(),
-            where_clauses: &self.0.provided_where_clauses(),
+            where_clauses: &where_clauses,
         };
 
         let display_impl = quote! { #display };
@@ -657,12 +686,20 @@ impl<'a> quote::ToTokens for ErrorImpl<'a> {
             variants_to_provide.push(error_provide_match_arm);
         }
 
+        let mut where_clauses = self.0.provided_where_clauses();
+        if let Some(explicit) = &self.0.error_bounds {
+            where_clauses.extend(explicit.iter().map(|p| quote!(#p)));
+        } else {
+            for c in &self.0.variants {
+                where_clauses.extend(bounds::error(c, &self.0.generics, crate_root, &self.0.name));
+            }
+        }
         let error_impl = Error {
             crate_root,
             parameterized_error_name: &self.0.parameterized_name(),
             source_arms: &variants_to_source,
             original_generics: shared::GenericsWithoutDefaults::new(&self.0.generics),
-            where_clauses: &self.0.provided_where_clauses(),
+            where_clauses: &where_clauses,
             provide_arms: &variants_to_provide,
         };
         let error_impl = quote! { #error_impl };
@@ -696,12 +733,25 @@ impl<'a> quote::ToTokens for ErrorCompatImpl<'a> {
             })
             .collect();
 
+        let mut where_clauses = self.0.provided_where_clauses();
+        if let Some(explicit) = &self.0.error_compat_bounds {
+            where_clauses.extend(explicit.iter().map(|p| quote!(#p)));
+        } else {
+            for c in &self.0.variants {
+                where_clauses.extend(bounds::compat(
+                    &self.0.name,
+                    c,
+                    &self.0.generics,
+                    &self.0.crate_root,
+                ));
+            }
+        }
         let error_compat_impl = ErrorCompat {
             crate_root: &self.0.crate_root,
             parameterized_error_name: &self.0.parameterized_name(),
             backtrace_arms: &variants_to_backtrace,
             original_generics: shared::GenericsWithoutDefaults::new(&self.0.generics),
-            where_clauses: &self.0.provided_where_clauses(),
+            where_clauses: &where_clauses,
         };
 
         let error_compat_impl = quote! { #error_compat_impl };
@@ -735,6 +785,43 @@ impl NamedStructInfo {
         let field_container = &self.field_container;
 
         let user_fields = selector_kind.user_fields();
+        let mut error_bounds = where_clauses.clone();
+        error_bounds.extend(
+            field_container
+                .error_bounds
+                .as_ref()
+                .map(|b| b.iter().map(|p| quote!(#p)).collect())
+                .unwrap_or_else(|| {
+                    bounds::error(field_container, &self.generics, &**crate_root, self.name())
+                }),
+        );
+        let mut compat_bounds = where_clauses.clone();
+        compat_bounds.extend(
+            field_container
+                .error_compat_bounds
+                .as_ref()
+                .map(|b| b.iter().map(|p| quote!(#p)).collect())
+                .unwrap_or_else(|| {
+                    bounds::compat(self.name(), field_container, &self.generics, &**crate_root)
+                }),
+        );
+        let mut display_bounds = where_clauses.clone();
+        match bounds::display(
+            self.name(),
+            [field_container],
+            &self.generics,
+            field_container.display_bounds.as_deref(),
+        ) {
+            Ok(b) => display_bounds.extend(b),
+            Err(e) => return e.to_compile_error(),
+        }
+        let mut construction_bounds = where_clauses.clone();
+        construction_bounds.extend(bounds::construction(
+            field_container,
+            &self.generics,
+            &**crate_root,
+            field_container.error_bounds.as_deref(),
+        ));
 
         use crate::shared::{Error, ErrorProvideMatchArm, ErrorSourceMatchArm};
 
@@ -759,7 +846,7 @@ impl NamedStructInfo {
             parameterized_error_name: &parameterized_struct_name,
             provide_arms: &[error_provide_match_arm],
             source_arms: &[error_source_match_arm],
-            where_clauses: &where_clauses,
+            where_clauses: &error_bounds,
         };
         let error_impl = quote! { #error_impl };
 
@@ -777,7 +864,7 @@ impl NamedStructInfo {
             parameterized_error_name: &parameterized_struct_name,
             backtrace_arms: &[match_arm],
             original_generics,
-            where_clauses: &where_clauses,
+            where_clauses: &compat_bounds,
         };
 
         use crate::shared::{Display, DisplayMatchArm};
@@ -796,7 +883,7 @@ impl NamedStructInfo {
             arms: &[arm],
             original_generics,
             parameterized_error_name: &parameterized_struct_name,
-            where_clauses: &where_clauses,
+            where_clauses: &display_bounds,
         };
 
         use crate::shared::ContextSelector;
@@ -827,7 +914,7 @@ impl NamedStructInfo {
             selector_base_name: &field_container.name,
             user_fields,
             visibility: selector_visibility,
-            where_clauses: &where_clauses,
+            where_clauses: &construction_bounds,
             default_suffix: &SuffixKind::Default,
         };
 
@@ -871,6 +958,9 @@ impl TupleStructInfo {
         let parameterized_struct_name = self.parameterized_name();
 
         let TupleStructInfo {
+            display_bounds,
+            error_bounds,
+            error_compat_bounds,
             crate_root,
             generics,
             name,
@@ -884,6 +974,23 @@ impl TupleStructInfo {
             .flat_map(|c| c.predicates.iter().map(|p| quote! { #p }))
             .collect();
 
+        let inner_type = transformation.target_ty();
+        let display_bounds = display_bounds
+            .map(|b| b.into_iter().map(|p| quote!(#p)).collect::<Vec<_>>())
+            .unwrap_or_else(|| vec![quote!(#inner_type: ::core::fmt::Display)]);
+        let error_bounds = error_bounds
+            .map(|b| b.into_iter().map(|p| quote!(#p)).collect::<Vec<_>>())
+            .unwrap_or_else(|| {
+                let mut predicates = vec![quote!(#inner_type: #crate_root::Error)];
+                predicates.extend(bounds::provider_types(
+                    provides.iter().map(|p| &p.ty),
+                    &generics,
+                ));
+                predicates
+            });
+        let error_compat_bounds = error_compat_bounds
+            .map(|b| b.into_iter().map(|p| quote!(#p)).collect::<Vec<_>>())
+            .unwrap_or_else(|| vec![quote!(#inner_type: #crate_root::ErrorCompat)]);
         let generics = shared::GenericsWithoutDefaults::new(&generics);
 
         let description_fn = quote! {
@@ -911,19 +1018,19 @@ impl TupleStructInfo {
         };
 
         let provide_fn = if cfg!(feature = "unstable-provider-api") {
-            use shared::error::PROVIDE_ARG;
-
             let explicit_calls = shared::error::quote_provides(&provides);
-
-            Some(quote! {
-                fn provide<'a>(&'a self, #PROVIDE_ARG: &mut #crate_root::error::Request<'a>) {
-                    match self {
-                        Self(v) => {
-                            #(#explicit_calls;)*
-                        }
-                    };
-                }
-            })
+            let body = quote! {
+                match self {
+                    Self(v) => {
+                        #(#explicit_calls;)*
+                    }
+                };
+            };
+            Some(shared::error::provide_method(
+                generics.generics,
+                &*crate_root,
+                body,
+            ))
         } else {
             None
         };
@@ -932,6 +1039,8 @@ impl TupleStructInfo {
             #[allow(single_use_lifetimes)]
             impl<#generics> #crate_root::Error for #parameterized_struct_name
             where
+                Self: ::core::fmt::Debug + ::core::fmt::Display,
+                #(#error_bounds,)*
                 #(#where_clauses),*
             {
                 #description_fn
@@ -945,6 +1054,7 @@ impl TupleStructInfo {
             #[allow(single_use_lifetimes)]
             impl<#generics> #crate_root::ErrorCompat for #parameterized_struct_name
             where
+                #(#error_compat_bounds,)*
                 #(#where_clauses),*
             {
                 #backtrace_fn
@@ -955,6 +1065,7 @@ impl TupleStructInfo {
             #[allow(single_use_lifetimes)]
             impl<#generics> ::core::fmt::Display for #parameterized_struct_name
             where
+                #(#display_bounds,)*
                 #(#where_clauses),*
             {
                 fn fmt(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {

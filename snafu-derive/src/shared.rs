@@ -473,7 +473,6 @@ pub mod context_selector {
             quote! {
                 impl<#generics> #crate_root::IntoError<#parameterized_error_name> for #parameterized_selector_name
                 where
-                    #parameterized_error_name: #crate_root::Error + #crate_root::ErrorCompat,
                     #(#extended_where_clauses),*
                 {
                     type Source = #source_ty;
@@ -759,11 +758,72 @@ pub mod display {
     }
 }
 
+pub(crate) fn fresh_lifetime(
+    generics: &syn::Generics,
+    tokens: &proc_macro2::TokenStream,
+) -> syn::Lifetime {
+    use syn::ext::IdentExt;
+    fn contains(tokens: proc_macro2::TokenStream, name: &str) -> bool {
+        tokens.into_iter().any(|token| match token {
+            proc_macro2::TokenTree::Ident(id) => id.unraw() == name,
+            proc_macro2::TokenTree::Group(g) => contains(g.stream(), name),
+            _ => false,
+        })
+    }
+
+    let mut name = String::from("__snafu");
+    while generics
+        .lifetimes()
+        .any(|p| p.lifetime.ident.unraw() == name)
+        || contains(tokens.clone(), &name)
+    {
+        name.push('_');
+    }
+    syn::Lifetime::new(&format!("'{}", name), proc_macro2::Span::call_site())
+}
+
 pub mod error {
     use super::{GenericsWithoutDefaults, StaticIdent};
     use crate::{FieldContainer, Provide, SourceField};
     use proc_macro2::TokenStream;
     use quote::{quote, ToTokens};
+
+    pub(crate) fn provide_method(
+        generics: &syn::Generics,
+        crate_root: &dyn ToTokens,
+        body: TokenStream,
+    ) -> TokenStream {
+        // Explicit expressions as well as field types may contain for<'a>
+        // binders. Inspect the actual method body, including macro arguments.
+        let lifetime = super::fresh_lifetime(generics, &body);
+        quote! {
+            fn provide<#lifetime>(&#lifetime self, #PROVIDE_ARG: &mut #crate_root::error::Request<#lifetime>) {
+                #body
+            }
+        }
+    }
+
+    impl FieldContainer {
+        pub(crate) fn provided_refs(&self) -> impl Iterator<Item = (&syn::Type, &syn::Ident)> {
+            let fields = self
+                .user_fields()
+                .iter()
+                .chain(&self.implicit_fields)
+                .chain(self.selector_kind.message_field())
+                .filter(|f| f.provide)
+                .map(|f| (&f.ty, f.name()));
+            let source = self
+                .selector_kind
+                .source_field()
+                .filter(|f| f.provide)
+                .map(|f| (f.transformation.source_ty(), f.name()));
+            fields.chain(source)
+        }
+
+        pub(crate) fn provided_backtrace(&self) -> Option<&crate::Field> {
+            self.backtrace_field.as_ref().filter(|f| f.provide)
+        }
+    }
 
     pub(crate) const PROVIDE_ARG: StaticIdent = StaticIdent("__snafu_provide_demand");
 
@@ -801,13 +861,12 @@ pub mod error {
             };
 
             let provide_fn = if cfg!(feature = "unstable-provider-api") {
-                Some(quote! {
-                    fn provide<'a>(&'a self, #PROVIDE_ARG: &mut #crate_root::error::Request<'a>) {
-                        match *self {
-                            #(#provide_arms,)*
-                        };
-                    }
-                })
+                let body = quote! {
+                    match *self {
+                        #(#provide_arms,)*
+                    };
+                };
+                Some(provide_method(original_generics.generics, crate_root, body))
             } else {
                 None
             };
@@ -898,44 +957,13 @@ pub mod error {
                 pattern_ident,
             } = *self;
 
-            let user_fields = field_container.user_fields();
-            let provides = field_container.provides();
             let field_names = super::AllFieldNames(field_container).field_names();
-
-            let explicit_calls = quote_provides(provides);
-
-            let provide_refs = user_fields
-                .iter()
-                .chain(&field_container.implicit_fields)
-                .chain(field_container.selector_kind.message_field())
-                .flat_map(|f| {
-                    if f.provide {
-                        Some((&f.ty, f.name()))
-                    } else {
-                        None
-                    }
-                });
-
-            let provided_source = field_container
-                .selector_kind
-                .source_field()
-                .filter(|f| f.provide);
-
-            let source_provide_ref =
-                provided_source.map(|f| (f.transformation.source_ty(), f.name()));
-
-            let provide_refs = provide_refs.chain(source_provide_ref);
-
-            let shorthand_calls = provide_refs.map(|(ty, name)| {
+            let explicit_calls = quote_provides(field_container.provides());
+            let shorthand_calls = field_container.provided_refs().map(|(ty, name)| {
                 quote! { #PROVIDE_ARG.provide_ref::<#ty>(#name) }
             });
 
-            let provided_backtrace = field_container
-                .backtrace_field
-                .as_ref()
-                .filter(|f| f.provide);
-
-            let provide_backtrace = provided_backtrace.map(|f| {
+            let provide_backtrace = field_container.provided_backtrace().map(|f| {
                 let name = f.name();
                 quote! {
                     if #PROVIDE_ARG.would_be_satisfied_by_ref_of::<#crate_root::Backtrace>() {
