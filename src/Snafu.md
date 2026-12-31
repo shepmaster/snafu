@@ -18,7 +18,9 @@ unique situations.
 ## Attribute cheat sheet
 
 Use this as a quick reminder of what each attribute can do and where
-it is valid. Detailed information on each attribute is below.
+it is valid. See [attribute contexts](guide::attributes) for the
+complete table of valid locations. Detailed information on each
+attribute is below.
 
 ### Enum
 
@@ -30,7 +32,7 @@ it is valid. Detailed information on each attribute is below.
 | `context(suffix(N))`            | Changes the default context selector suffix from `Snafu` to `N`                                             |
 | `crate_root(C)`                 | Generated code refers to a crate named `C` instead of the default `snafu`                                   |
 
-### Enum variant or struct
+### Enum variant or named struct
 
 | Option (inside `#[snafu(...)]`) | Description                                                                                                                                                      |
 |---------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -813,8 +815,8 @@ fn do_request() -> Result<(), RequestError> {
 }
 ```
 
-You can use `#[snafu(implicit(false))]` if a field is incorrectly
-automatically identified as containing implicit data.
+`#[snafu(implicit(false))]` has no effect and is rejected; implicit
+data is only generated for fields marked with `#[snafu(implicit)]`.
 
 ## Controlling stringly-typed errors
 

@@ -9,6 +9,9 @@ Start by getting a high-level idea of what SNAFU can do by looking at
 the [quick example](crate) and some [more examples](guide::examples),
 then take a peek at [our design philosophy](guide::philosophy).
 
+For a reference of every SNAFU attribute and where it is valid, see
+[attribute contexts](guide::attributes).
+
 For more advanced usage, take a deeper dive into [what the `Snafu`
 macro generates](guide::what_code_is_generated), how to create [opaque
 error types](guide::opaque), how to create [error
